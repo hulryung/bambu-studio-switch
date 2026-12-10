@@ -60,10 +60,13 @@ bambu-switch app            # 더블클릭용 런처 앱 만들기
 
 `bambu-switch app`을 실행하면 프로필마다 `~/Applications/Bambu Studio - <이름>.app`이 만들어집니다. 아이콘은 Bambu Studio 아이콘을 씁니다.
 
-- Spotlight(⌘Space)에서 `Bambu Studio - home`을 입력해 실행하거나
+- Spotlight(⌘Space)나 Raycast, Alfred 같은 런처에서 `bambu`를 입력해 고르거나
 - Dock에 끌어다 두고 클릭하면
 
-Bambu Studio를 종료하고, 해당 계정으로 바꾼 뒤 다시 실행합니다. 처음 실행할 때 macOS가 "Bambu Studio를 제어하도록 허용할지" 물으면 허용하세요(Bambu Studio를 정상 종료하는 데 필요합니다).
+Bambu Studio를 종료하고, 해당 계정으로 바꾼 뒤 다시 실행합니다.
+
+<img src="docs/launcher-search.png" alt="런처에서 bambu를 검색하면 Bambu Studio - home, Bambu Studio - work가 함께 나온다" width="600">
+ 처음 실행할 때 macOS가 "Bambu Studio를 제어하도록 허용할지" 물으면 허용하세요(Bambu Studio를 정상 종료하는 데 필요합니다).
 
 **2. 메뉴에서 고르기**
 
