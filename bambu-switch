@@ -1,0 +1,404 @@
+#!/bin/bash
+#
+# bambu-switch — Bambu Studio 계정(프로필) 전환기 (macOS)
+#
+# ~/Library/Application Support/BambuStudio 를 심볼릭 링크로 만들고,
+# 프로필별 실제 폴더(BambuStudio-<name>)로 대상을 바꿔 끼운다.
+# 용량이 큰 plugins / hms / log 는 BambuStudio.shared/ 에 하나만 두고 모든 프로필이 공유한다.
+#
+#   BambuStudio            -> BambuStudio-work        (심볼릭 링크)
+#   BambuStudio-work/      로그인 세션(BambuNetworkEngine.conf) + 설정
+#   BambuStudio-home/
+#   BambuStudio.shared/    plugins/ hms/ log/ backup-*/
+#
+set -euo pipefail
+
+SUPPORT="$HOME/Library/Application Support"
+LINK="$SUPPORT/BambuStudio"
+PREFIX="BambuStudio-"
+SHARED="$SUPPORT/BambuStudio.shared"
+SHARED_ITEMS=(plugins hms log)
+APP_PATH="${BAMBU_APP:-/Applications/BambuStudio.app}"
+PROC="${BAMBU_PROC:-BambuStudio}"
+QUIT_TIMEOUT=30
+APPS_DIR="${BAMBU_APPS_DIR:-$HOME/Applications}"
+VERSION="1.0.0"
+
+if [[ -t 1 ]]; then
+    RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[0;33m'; BLUE=$'\033[0;34m'; NC=$'\033[0m'
+else
+    RED=; GREEN=; YELLOW=; BLUE=; NC=
+fi
+err()  { echo "${RED}오류:${NC} $*" >&2; }
+die()  { err "$@"; exit 1; }
+ok()   { echo "${GREEN}$*${NC}"; }
+info() { echo "${BLUE}$*${NC}"; }
+warn() { echo "${YELLOW}$*${NC}"; }
+
+profile_dir() { echo "$SUPPORT/${PREFIX}$1"; }
+
+validate_name() {
+    [[ -n "${1:-}" ]] || die "프로필 이름이 필요합니다."
+    [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || die "프로필 이름은 영문/숫자/-/_ 만 가능합니다: $1"
+    case "$1" in
+        init|add|create|list|ls|status|delete|rm|restore|help|app|apps|pick|version) die "'$1' 은 명령어라 프로필 이름으로 쓸 수 없습니다." ;;
+    esac
+}
+
+is_managed() { [[ -L "$LINK" ]]; }
+
+current_profile() {
+    if [[ -L "$LINK" ]]; then
+        basename "$(readlink "$LINK")" | sed "s/^${PREFIX}//"
+    fi
+}
+
+require_managed() {
+    is_managed || die "아직 초기화되지 않았습니다. 먼저 'bambu-switch init <이름>' 을 실행하세요."
+}
+
+is_running() { pgrep -x "$PROC" >/dev/null 2>&1; }
+
+# Bambu Studio 를 정상 종료한다. 저장 안 한 프로젝트가 있으면 저장 여부 창이 뜨므로 기다린다.
+# 시간 안에 안 꺼지면 강제 종료하지 않고 멈춘다 (--force 일 때만 kill).
+quit_app() {
+    is_running || return 0
+    info "Bambu Studio 종료 중... (저장 확인 창이 뜨면 처리해 주세요)"
+    osascript -e "quit app \"$PROC\"" >/dev/null 2>&1 || true
+    local i
+    for ((i = 0; i < QUIT_TIMEOUT * 2; i++)); do
+        is_running || { sleep 0.5; return 0; }
+        sleep 0.5
+    done
+    if [[ "${FORCE:-0}" == 1 ]]; then
+        warn "정상 종료되지 않아 강제 종료합니다."
+        killall "$PROC" 2>/dev/null || true
+        sleep 1
+        ! is_running
+    else
+        die "Bambu Studio 가 ${QUIT_TIMEOUT}초 안에 종료되지 않았습니다. 직접 종료하거나 --force 를 붙여 다시 실행하세요."
+    fi
+}
+
+launch_app() {
+    [[ "${NO_LAUNCH:-0}" == 1 ]] && return 0
+    info "Bambu Studio 실행..."
+    open "$APP_PATH"
+}
+
+# 프로필 안의 plugins/hms/log 를 공유 폴더로 향하는 심볼릭 링크로 맞춘다.
+link_shared() {
+    local pdir="$1" item target
+    mkdir -p "$SHARED"
+    for item in "${SHARED_ITEMS[@]}"; do
+        target="$SHARED/$item"
+        if [[ -L "$pdir/$item" ]]; then
+            [[ "$(readlink "$pdir/$item")" == "$target" ]] || ln -sfn "$target" "$pdir/$item"
+            mkdir -p "$target"
+        elif [[ -d "$pdir/$item" ]]; then
+            if [[ ! -e "$target" ]]; then
+                mv "$pdir/$item" "$target"
+                ln -s "$target" "$pdir/$item"
+            else
+                # Bambu Studio 가 링크를 지우고 실제 폴더를 새로 만든 경우. 데이터는 건드리지 않는다.
+                warn "  주의: $pdir/$item 가 공유 링크가 아닌 실제 폴더입니다 (그대로 둡니다)."
+            fi
+        else
+            mkdir -p "$target"
+            ln -s "$target" "$pdir/$item"
+        fi
+    done
+}
+
+# 이전 프로필의 최근 프로젝트 목록을 새 프로필로 복사한다.
+sync_recents() {
+    local from="$1/BambuStudio.conf" to="$2/BambuStudio.conf"
+    [[ -f "$from" && -f "$to" ]] || return 0
+    python3 -I - "$from" "$to" <<'PY' 2>/dev/null || warn "  (최근 파일 목록 동기화 실패 — 무시)"
+import json, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src) as f: a = json.load(f)
+with open(dst) as f: b = json.load(f)
+changed = False
+for k in ("recent_projects", "recent"):
+    if k in a and b.get(k) != a[k]:
+        b[k] = a[k]; changed = True
+if changed:
+    tmp = dst + ".tmp"
+    with open(tmp, "w") as f: json.dump(b, f, indent=4, ensure_ascii=False)
+    import os; os.replace(tmp, dst)
+PY
+}
+
+# 새 프로필용으로 복사한 BambuStudio.conf 에서 계정/프린터 관련 값을 지운다.
+sanitize_conf() {
+    local conf="$1/BambuStudio.conf"
+    [[ -f "$conf" ]] || return 0
+    python3 -I - "$conf" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+with open(p) as f: j = json.load(f)
+for k in ("access_code", "user_access_code", "ams_filament_ids"):
+    j.pop(k, None)
+app = j.get("app", {})
+for k in ("preset_folder", "user_last_selected_machine", "last_monitor_machine"):
+    app.pop(k, None)
+tmp = p + ".tmp"
+with open(tmp, "w") as f: json.dump(j, f, indent=4, ensure_ascii=False)
+os.replace(tmp, p)
+PY
+}
+
+cmd_init() {
+    local name="${1:-}"
+    validate_name "$name"
+    if is_managed; then
+        info "이미 초기화되어 있습니다."; cmd_list; return 0
+    fi
+    local pdir; pdir="$(profile_dir "$name")"
+    [[ -e "$pdir" ]] && die "$pdir 가 이미 있습니다."
+
+    if [[ -d "$LINK" ]]; then
+        quit_app
+        local bk="$SHARED/backup-$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$bk"
+        for f in BambuStudio.conf BambuNetworkEngine.conf user; do
+            [[ -e "$LINK/$f" ]] && cp -R "$LINK/$f" "$bk/"
+        done
+        ok "설정 백업: $bk"
+        mv "$LINK" "$pdir"
+        ok "기존 데이터를 프로필 '$name' 으로 옮겼습니다."
+    else
+        mkdir -p "$pdir"
+        info "기존 Bambu Studio 데이터가 없어 빈 프로필 '$name' 을 만들었습니다."
+    fi
+    link_shared "$pdir"
+    ln -s "$pdir" "$LINK"
+    ok "초기화 완료. 현재 프로필: $name"
+    echo "다른 계정 추가:  bambu-switch add <이름>"
+}
+
+cmd_add() {
+    local name="${1:-}"
+    validate_name "$name"
+    require_managed
+    local pdir src; pdir="$(profile_dir "$name")"; src="$(readlink "$LINK")"
+    [[ -e "$pdir" ]] && die "프로필 '$name' 이 이미 있습니다."
+
+    # 현재 프로필의 설정을 복사하되 로그인 세션, 계정별 프리셋, 캐시, 공유 폴더는 뺀다.
+    mkdir -p "$pdir"
+    rsync -a \
+        --exclude '/BambuNetworkEngine.conf' \
+        --exclude '/cache/' \
+        --exclude '/plugins' --exclude '/hms' --exclude '/log' \
+        --exclude '/user/[0-9]*' \
+        --exclude '*.tmp' \
+        "$src/" "$pdir/"
+    sanitize_conf "$pdir"
+    link_shared "$pdir"
+    ok "프로필 '$name' 을 만들었습니다 (현재 프로필 '$(current_profile)' 의 앱 설정 복사, 로그인 정보 제외)."
+    echo "전환 후 해당 계정으로 한 번 로그인하세요:  bambu-switch $name"
+    echo "런처 앱 만들기:  bambu-switch app $name"
+}
+
+cmd_switch() {
+    local name="$1"
+    validate_name "$name"
+    require_managed
+    local pdir cur; pdir="$(profile_dir "$name")"; cur="$(current_profile)"
+    [[ -d "$pdir" ]] || { err "프로필 '$name' 이 없습니다."; cmd_list; exit 1; }
+
+    if [[ "$name" == "$cur" ]]; then
+        info "이미 '$name' 프로필입니다."
+        is_running || launch_app
+        return 0
+    fi
+    quit_app
+    is_running && die "Bambu Studio 가 아직 실행 중입니다."
+    [[ -n "$cur" && -d "$(profile_dir "$cur")" ]] && sync_recents "$(profile_dir "$cur")" "$pdir"
+    link_shared "$pdir"
+    ln -sfn "$pdir" "$LINK"
+    ok "'$cur' → '$name' 전환 완료"
+    launch_app
+}
+
+all_profiles() {
+    local d
+    for d in "$SUPPORT/${PREFIX}"*; do
+        [[ -d "$d" && ! -L "$d" ]] && basename "$d" | sed "s/^${PREFIX}//"
+    done
+    return 0
+}
+
+app_path() { echo "$APPS_DIR/Bambu Studio - $1.app"; }
+
+# 더블클릭하면 해당 프로필로 전환되는 런처 앱을 만든다 (~/Applications → Spotlight, Launchpad, Dock 에서 사용).
+make_app() {
+    local name="$1" self app icon
+    self="$(python3 -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")"
+    app="$(app_path "$name")"
+    mkdir -p "$APPS_DIR"
+    rm -rf "$app"
+    # 에러가 나면 (예: 저장 확인 창 때문에 종료가 안 됨) 대화상자로 보여준다.
+    osacompile -o "$app" -e "
+try
+    do shell script quoted form of \"$self\" & \" \" & quoted form of \"$name\"
+on error errMsg
+    display dialog errMsg buttons {\"확인\"} default button 1 with title \"Bambu Studio - $name\" with icon caution
+end try" >/dev/null 2>&1 || die "런처 앱을 만들지 못했습니다: $app"
+    icon="$APP_PATH/Contents/Resources/Icon.icns"
+    if [[ -f "$icon" ]]; then
+        # 최신 macOS 는 Assets.car 의 아이콘을 먼저 쓰므로 지우고 applet.icns 만 쓰게 한다.
+        cp "$icon" "$app/Contents/Resources/applet.icns"
+        rm -f "$app/Contents/Resources/Assets.car"
+        /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$app/Contents/Info.plist" >/dev/null 2>&1 || true
+    fi
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier local.bambu-switch.$name" "$app/Contents/Info.plist" >/dev/null 2>&1 \
+        || /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string local.bambu-switch.$name" "$app/Contents/Info.plist" >/dev/null 2>&1 || true
+    touch "$app"
+    codesign --force --sign - "$app" >/dev/null 2>&1 || true
+    ok "런처 앱: $app"
+}
+
+cmd_app() {
+    local name="${1:-}" n
+    if [[ -z "$name" || "$name" == "--all" ]]; then
+        require_managed
+        while read -r n; do [[ -n "$n" ]] && make_app "$n"; done < <(all_profiles)
+    else
+        validate_name "$name"
+        [[ -d "$(profile_dir "$name")" ]] || die "프로필 '$name' 이 없습니다."
+        make_app "$name"
+    fi
+    echo "Spotlight(⌘Space)에서 'Bambu Studio - <이름>' 으로 실행하거나 Dock 에 끌어다 두세요."
+}
+
+# 인자 없이 실행하면 번호로 고르는 메뉴를 띄운다.
+cmd_pick() {
+    if ! is_managed; then
+        cmd_help; echo; warn "아직 초기화되지 않았습니다: bambu-switch init <이름>"; return 0
+    fi
+    local profiles=() cur n i choice
+    while read -r n; do [[ -n "$n" ]] && profiles+=("$n"); done < <(all_profiles)
+    cur="$(current_profile)"
+    echo "Bambu Studio 프로필 (현재: $cur)"
+    for i in "${!profiles[@]}"; do
+        if [[ "${profiles[$i]}" == "$cur" ]]; then echo "  $((i + 1))) ${GREEN}${profiles[$i]}${NC} (사용 중)"
+        else echo "  $((i + 1))) ${profiles[$i]}"; fi
+    done
+    read -r -p "번호 선택 (Enter=취소): " choice
+    [[ -z "$choice" ]] && return 0
+    [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#profiles[@]} )) || die "잘못된 선택: $choice"
+    cmd_switch "${profiles[$((choice - 1))]}"
+}
+
+cmd_list() {
+    local cur d n mark login found=0
+    cur="$(current_profile || true)"
+    for d in "$SUPPORT/${PREFIX}"*; do
+        [[ -d "$d" && ! -L "$d" ]] || continue
+        found=1
+        n="$(basename "$d" | sed "s/^${PREFIX}//")"
+        login="로그인 정보 없음"; [[ -f "$d/BambuNetworkEngine.conf" ]] && login="로그인 정보 있음"
+        if [[ "$n" == "$cur" ]]; then mark="${GREEN}* $n${NC} (사용 중)"; else mark="  $n"; fi
+        echo "  $mark  — $login"
+    done
+    [[ $found == 1 ]] || warn "  프로필이 없습니다. 'bambu-switch init <이름>' 으로 시작하세요."
+}
+
+cmd_status() {
+    if is_managed; then
+        echo "현재 프로필: $(current_profile)"
+        echo "경로: $(readlink "$LINK")"
+    elif [[ -d "$LINK" ]]; then
+        echo "관리되지 않음 (일반 폴더). 'bambu-switch init <이름>' 으로 시작하세요."
+    else
+        echo "Bambu Studio 데이터 폴더가 없습니다."
+    fi
+    is_running && echo "Bambu Studio: 실행 중" || echo "Bambu Studio: 꺼져 있음"
+}
+
+cmd_delete() {
+    local name="${1:-}"
+    validate_name "$name"
+    local pdir; pdir="$(profile_dir "$name")"
+    [[ -d "$pdir" ]] || die "프로필 '$name' 이 없습니다."
+    [[ "$name" == "$(current_profile)" ]] && die "사용 중인 프로필은 지울 수 없습니다. 먼저 다른 프로필로 전환하세요."
+    read -r -p "프로필 '$name' (로그인 정보와 설정)을 삭제할까요? [y/N] " a
+    [[ "$a" =~ ^[Yy]$ ]] || { echo "취소했습니다."; return 0; }
+    rm -rf "$(app_path "$name")"
+    rm -rf "$pdir"   # 안의 plugins/hms/log 는 링크라서 공유 폴더는 지워지지 않는다
+    ok "삭제했습니다: $name"
+}
+
+# 원래 구조로 되돌린다: 현재 프로필을 일반 BambuStudio 폴더로, 공유 폴더를 그 안으로 되돌린다.
+cmd_restore() {
+    require_managed
+    local cur pdir item; cur="$(current_profile)"; pdir="$(readlink "$LINK")"
+    read -r -p "현재 프로필 '$cur' 을 일반 BambuStudio 폴더로 되돌릴까요? [y/N] " a
+    [[ "$a" =~ ^[Yy]$ ]] || { echo "취소했습니다."; return 0; }
+    quit_app
+    rm "$LINK"
+    mv "$pdir" "$LINK"
+    for item in "${SHARED_ITEMS[@]}"; do
+        if [[ -L "$LINK/$item" && -d "$SHARED/$item" ]]; then
+            rm "$LINK/$item"
+            mv "$SHARED/$item" "$LINK/$item"
+        fi
+    done
+    rm -rf "$APPS_DIR"/"Bambu Studio - "*.app
+    ok "복원 완료. Bambu Studio 데이터는 다시 일반 폴더입니다 (계정: $cur)."
+    local rest=("$SUPPORT/${PREFIX}"*)
+    if [[ -e "${rest[0]}" ]]; then
+        warn "남은 프로필 폴더(필요 없으면 직접 지우세요):"
+        printf '  %s\n' "${rest[@]}"
+    fi
+    echo "백업 폴더: $SHARED"
+}
+
+cmd_help() {
+    cat <<EOF
+bambu-switch — Bambu Studio 계정 전환
+
+사용법:
+  bambu-switch                  번호로 프로필을 골라 전환
+  bambu-switch init <이름>      지금 데이터를 프로필 <이름> 으로 만들고 관리 시작
+  bambu-switch add <이름>       새 프로필 추가 (현재 앱 설정 복사, 로그인 정보 제외)
+  bambu-switch <이름>           해당 프로필로 전환 (Bambu Studio 종료 후 다시 실행)
+  bambu-switch list             프로필 목록
+  bambu-switch status           현재 상태
+  bambu-switch delete <이름>    프로필 삭제
+  bambu-switch app [이름]       더블클릭용 런처 앱 생성 (~/Applications, 이름 생략 시 전부)
+  bambu-switch restore          원래 구조(일반 폴더)로 되돌리기
+  bambu-switch version          버전
+
+옵션:
+  --no-launch   전환 후 Bambu Studio 를 실행하지 않음
+  --force       정상 종료가 안 되면 강제 종료
+EOF
+}
+
+# ── 인자 처리 ───────────────────────────────────────────
+ARGS=()
+for a in "$@"; do
+    case "$a" in
+        --no-launch) NO_LAUNCH=1 ;;
+        --force)     FORCE=1 ;;
+        *)           ARGS+=("$a") ;;
+    esac
+done
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+
+case "${1:-}" in
+    init)                 cmd_init "${2:-}" ;;
+    add|create)           cmd_add "${2:-}" ;;
+    list|ls)              cmd_list ;;
+    status)               cmd_status ;;
+    delete|rm)            cmd_delete "${2:-}" ;;
+    restore)              cmd_restore ;;
+    app|apps)             cmd_app "${2:-}" ;;
+    version|--version|-v) echo "bambu-switch $VERSION" ;;
+    help|-h|--help)       cmd_help ;;
+    "")                   cmd_pick ;;
+    *)                    cmd_switch "$1" ;;
+esac
