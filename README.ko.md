@@ -27,11 +27,21 @@ Bambu Studio는 모든 데이터(로그인 세션 포함)를 `~/Library/Applicat
 
 ## 설치
 
+최신 릴리즈를 설치합니다.
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hulryung/bambu-studio-switch/main/install.sh | bash
+curl -fsSL https://github.com/hulryung/bambu-studio-switch/releases/latest/download/install.sh | bash
 ```
 
-또는 저장소를 받아서 설치합니다.
+설치 스크립트는 [최신 릴리즈](https://github.com/hulryung/bambu-studio-switch/releases/latest)에서 `bambu-switch`를 받아 SHA-256 체크섬을 확인한 뒤 설치합니다. 업데이트할 때도 같은 명령을 다시 실행하면 되고, 이미 만든 런처 앱도 자동으로 갱신됩니다.
+
+특정 버전을 설치하려면:
+
+```bash
+curl -fsSL https://github.com/hulryung/bambu-studio-switch/releases/latest/download/install.sh | BAMBU_SWITCH_VERSION=1.0.0 bash
+```
+
+또는 저장소를 받아서 설치합니다(받은 저장소에 있는 파일이 설치됩니다).
 
 ```bash
 git clone https://github.com/hulryung/bambu-studio-switch.git

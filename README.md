@@ -27,11 +27,21 @@ Bambu Studio keeps all of its data, including the login session, in one fixed pl
 
 ## Install
 
+Install the latest release:
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hulryung/bambu-studio-switch/main/install.sh | bash
+curl -fsSL https://github.com/hulryung/bambu-studio-switch/releases/latest/download/install.sh | bash
 ```
 
-Or from a clone:
+The installer downloads `bambu-switch` from the [latest release](https://github.com/hulryung/bambu-studio-switch/releases/latest) and checks its SHA-256 checksum before installing. Run the same command again to update. Launcher apps you already created are refreshed automatically.
+
+To install a specific version:
+
+```bash
+curl -fsSL https://github.com/hulryung/bambu-studio-switch/releases/latest/download/install.sh | BAMBU_SWITCH_VERSION=1.0.0 bash
+```
+
+Or from a clone (installs the copy in the clone):
 
 ```bash
 git clone https://github.com/hulryung/bambu-studio-switch.git
